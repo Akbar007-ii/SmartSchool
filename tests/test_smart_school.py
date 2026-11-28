@@ -414,6 +414,22 @@ def test_grade_history_notifications_and_export(client, freeze_time):
     parent_titles = [n["title"] for n in client.get("/notifications", headers=auth(S["parent"])).json()]
     assert any(title.startswith("Жаңы баа: 3") for title in parent_titles)
 
+    # Мугалим бааны оңдоду (автосактоо) — жаңы билдирүү кошулбайт, бары жаңыланат
+    r = client.put("/journal", headers=auth(S["teacher"]), json={
+        "assignment_id": S["assignment"], "date": today,
+        "entries": [{"student_id": S["erkin_id"], "grade_value": 4, "attendance": "Б"}]})
+    assert r.status_code == 200, r.text
+    erkin_name = client.get("/me", headers=auth(S["erkin"])).json()["full_name"]
+    unread_grades = [
+        n for n in client.get("/notifications?unread_only=true", headers=auth(S["parent"])).json()
+        if n["title"].startswith("Жаңы баа:") and n["body"].startswith(erkin_name)
+    ]
+    assert [n["title"].split(" — ")[0] for n in unread_grades] == ["Жаңы баа: 4"]
+
+    # Бөтөн баланын тарыхы жабык: ата-эне жана окуучу башка окуучунун id'син бере албайт
+    assert client.get(f"/journal/history?student_id={S['aidana_id']}", headers=auth(S["parent"])).status_code in (403, 404)
+    assert client.get(f"/journal/history?student_id={S['aidana_id']}", headers=auth(S["erkin"])).status_code in (403, 404)
+
     # Айлык табель Excel файл болуп жүктөлөт; окуучуга жабык
     r = client.get(f"/journal/month/export?assignment_id={S['assignment']}&month={today[:7]}", headers=auth(S["director"]))
     assert r.status_code == 200 and r.content[:2] == b"PK"
@@ -829,6 +845,8 @@ def test_schedule(client):
     r = client.post("/schedule", headers=h, json={
         "assignment_id": math_a, "weekday": 1, "lesson_number": 2, "room": "101"})
     assert r.status_code == 201, r.text
+    lessons = {c["id"]: c["lessons_count"] for c in client.get("/classes/", headers=h).json()}
+    assert lessons[S["class"]] > 0
     r = client.post("/schedule", headers=h, json={
         "assignment_id": kg_b, "weekday": 1, "lesson_number": 2, "room": "101"})
     assert r.status_code == 409 and "кабинет" in r.json()["detail"]
@@ -915,6 +933,11 @@ def test_system_admin(client, db):
 
     r = client.get("/me", headers=sa)
     assert r.status_code == 200 and r.json()["role"] == "SYSTEM_ADMIN" and r.json()["school"] is None
+
+    r = client.get("/system/client-errors", headers=sa)
+    assert r.status_code == 200, r.text
+    assert any(e["message"] == "TypeError: x is undefined" and e["user_name"] is None for e in r.json())
+    assert any(e["message"] == "Boom" and e["user_name"] for e in r.json())
 
     # Мектеп администраторлору /system жабык
     for token in (S["director"], S["teacher"], S["erkin"], S["parent"]):

@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from openpyxl import Workbook
 from openpyxl.utils import get_column_letter
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from mysite.db.database import get_db
@@ -25,6 +26,7 @@ from mysite.db.models import (
     Classes,
     GradeHistory,
     JournalEntries,
+    Notifications,
     ParentStudents,
     PeriodGrades,
     ScheduleLessons,
@@ -121,8 +123,15 @@ def record_change(
     )
 
 
-def notify_new_grades(db: Session, assignment: TeacherAssignments, day: date, grades: dict[int, int]) -> None:
-    """Жаңы же өзгөргөн баа тууралуу окуучуга жана анын ата-энелерине билдирүү."""
+def notify_new_grades(
+    db: Session, assignment: TeacherAssignments, day: date, grades: dict[int, Optional[int]]
+) -> None:
+    """Баа тууралуу окуучуга жана анын ата-энелерине билдирүү.
+
+    Бир окуучуга бир сабак жана бир күн боюнча окула элек билдирүү бирөө гана болот:
+    журнал автоматтык сакталганда (мугалим бааны оңдосо) жаңы билдирүү кошулбайт —
+    барынын тексти жаңыланат. Баа өчүрүлсө, окула элек билдирүү да өчөт.
+    """
     if not grades:
         return
     parents: dict[int, list[int]] = defaultdict(list)
@@ -131,16 +140,32 @@ def notify_new_grades(db: Session, assignment: TeacherAssignments, day: date, gr
     ):
         parents[student_id].append(parent_id)
     subject_name = assignment.subject.name if assignment.subject else ""
+
     for student_id, grade in grades.items():
         student = db.get(Users, student_id)
-        student_name = student.full_name if student else ""
-        notify(
-            db,
-            [student_id, *parents[student_id]],
-            title=f"Жаңы баа: {grade} — {subject_name}",
-            body=f"{student_name} · {day.strftime('%d.%m.%Y')}",
-            link="/diary",
-        )
+        body = f"{student.full_name if student else ''} · {day.strftime('%d.%m.%Y')}"
+        recipients = [student_id, *parents[student_id]]
+        unread = {
+            n.user_id: n
+            for n in db.query(Notifications).filter(
+                Notifications.user_id.in_(recipients),
+                Notifications.link == "/diary",
+                Notifications.body == body,
+                Notifications.title.endswith(f"— {subject_name}"),
+                Notifications.is_read.is_(False),
+            )
+        }
+        title = f"Жаңы баа: {grade} — {subject_name}"
+        for user_id in recipients:
+            existing = unread.get(user_id)
+            if grade is None:
+                if existing is not None:
+                    db.delete(existing)
+            elif existing is not None:
+                existing.title = title
+                existing.created_at = func.now()
+            else:
+                notify(db, user_id, title=title, body=body, link="/diary")
 
 
 def ensure_can_view_assignment(db: Session, user: Users, assignment: TeacherAssignments):
@@ -298,7 +323,7 @@ def save_journal(
     }
 
     saved, deleted = 0, 0
-    new_grades: dict[int, int] = {}
+    new_grades: dict[int, Optional[int]] = {}
     for item in data.entries:
         attendance = "С" if item.student_id in excused else item.attendance
         entry = existing.get(item.student_id)
@@ -312,7 +337,7 @@ def save_journal(
             day=data.date,
             changed_by=current_user.id,
         )
-        if item.grade_value is not None and item.grade_value != old_values[0]:
+        if item.grade_value != old_values[0]:
             new_grades[item.student_id] = item.grade_value
 
         if item.grade_value is None and attendance is None and not item.comment:
