@@ -10,14 +10,22 @@ from collections import defaultdict
 from datetime import date, timedelta
 from typing import Optional
 
+from io import BytesIO
+from urllib.parse import quote
+
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
 from sqlalchemy.orm import Session
 
 from mysite.db.database import get_db
 from mysite.db.models import (
     AbsenceRequests,
     Classes,
+    GradeHistory,
     JournalEntries,
+    ParentStudents,
     PeriodGrades,
     ScheduleLessons,
     StudentEnrollments,
@@ -27,6 +35,7 @@ from mysite.db.models import (
 )
 from mysite.db.schema import JournalSave, PeriodGradesSave
 from mysite.security.permissions import get_current_user, require_roles
+from mysite.services.notifications import notify
 from mysite.services.rating import entry_xp, recompute_subject_xp, sync_badges
 from mysite.services.school import (
     ADMIN_ROLES,
@@ -82,6 +91,56 @@ def excused_student_ids(db: Session, class_id: int, day: date) -> set[int]:
             AbsenceRequests.status == "APPROVED",
         )
     }
+
+
+def record_change(
+    db: Session,
+    entry_values: tuple,
+    new_values: tuple,
+    *,
+    assignment: TeacherAssignments,
+    student_id: int,
+    day: date,
+    changed_by: int,
+) -> None:
+    """Баа же катышуу өзгөрсө — тарыхка жазуу (ким, качан, эмнеден эмнеге)."""
+    if entry_values == new_values:
+        return
+    db.add(
+        GradeHistory(
+            school_id=assignment.school_id,
+            assignment_id=assignment.id,
+            student_id=student_id,
+            date=day,
+            old_grade=entry_values[0],
+            new_grade=new_values[0],
+            old_attendance=entry_values[1],
+            new_attendance=new_values[1],
+            changed_by=changed_by,
+        )
+    )
+
+
+def notify_new_grades(db: Session, assignment: TeacherAssignments, day: date, grades: dict[int, int]) -> None:
+    """Жаңы же өзгөргөн баа тууралуу окуучуга жана анын ата-энелерине билдирүү."""
+    if not grades:
+        return
+    parents: dict[int, list[int]] = defaultdict(list)
+    for student_id, parent_id in db.query(ParentStudents.student_id, ParentStudents.parent_id).filter(
+        ParentStudents.student_id.in_(grades.keys())
+    ):
+        parents[student_id].append(parent_id)
+    subject_name = assignment.subject.name if assignment.subject else ""
+    for student_id, grade in grades.items():
+        student = db.get(Users, student_id)
+        student_name = student.full_name if student else ""
+        notify(
+            db,
+            [student_id, *parents[student_id]],
+            title=f"Жаңы баа: {grade} — {subject_name}",
+            body=f"{student_name} · {day.strftime('%d.%m.%Y')}",
+            link="/diary",
+        )
 
 
 def ensure_can_view_assignment(db: Session, user: Users, assignment: TeacherAssignments):
@@ -239,9 +298,22 @@ def save_journal(
     }
 
     saved, deleted = 0, 0
+    new_grades: dict[int, int] = {}
     for item in data.entries:
         attendance = "С" if item.student_id in excused else item.attendance
         entry = existing.get(item.student_id)
+        old_values = (entry.grade_value, entry.attendance) if entry else (None, None)
+        record_change(
+            db,
+            old_values,
+            (item.grade_value, attendance),
+            assignment=assignment,
+            student_id=item.student_id,
+            day=data.date,
+            changed_by=current_user.id,
+        )
+        if item.grade_value is not None and item.grade_value != old_values[0]:
+            new_grades[item.student_id] = item.grade_value
 
         if item.grade_value is None and attendance is None and not item.comment:
             if entry is not None:
@@ -264,6 +336,7 @@ def save_journal(
         entry.comment = item.comment
         saved += 1
 
+    notify_new_grades(db, assignment, data.date, new_grades)
     db.flush()
     recompute_subject_xp(
         db, assignment.school_id, {(sid, assignment.subject_id) for sid in seen}
@@ -294,6 +367,15 @@ def delete_journal_entry(
         raise HTTPException(status_code=403, detail="Өз сабагыңыздын жазуусун гана өчүрө аласыз")
 
     pair = (entry.student_id, entry.assignment.subject_id)
+    record_change(
+        db,
+        (entry.grade_value, entry.attendance),
+        (None, None),
+        assignment=entry.assignment,
+        student_id=entry.student_id,
+        day=entry.date,
+        changed_by=current_user.id,
+    )
     db.delete(entry)
     db.flush()
     recompute_subject_xp(db, current_user.school_id, {pair})
@@ -802,3 +884,128 @@ def save_period_grades(
 
     db.commit()
     return {"message": "Жыйынтык баалар сакталды", "saved": saved, "deleted": deleted}
+
+
+# =====================================================
+# История изменений оценок
+# =====================================================
+
+@router.get("/history")
+def get_grade_history(
+    assignment_id: Optional[int] = None,
+    student_id: Optional[int] = None,
+    day: Optional[date] = None,
+    current_user: Users = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Ким, качан жана кандай өзгөрттү.
+
+    Мугалим жана администрация — сабак (assignment_id) боюнча, керек болсо күн менен.
+    Окуучу жана ата-эне — өз баласынын (student_id) тарыхы гана.
+    """
+    query = db.query(GradeHistory).filter(GradeHistory.school_id == current_user.school_id)
+
+    if current_user.role in STAFF_ROLES and assignment_id is not None:
+        assignment = get_assignment_or_404(db, assignment_id, current_user.school_id)
+        ensure_can_view_assignment(db, current_user, assignment)
+        query = query.filter(GradeHistory.assignment_id == assignment.id)
+        if student_id is not None:
+            query = query.filter(GradeHistory.student_id == student_id)
+    else:
+        student = resolve_student_for_viewer(db, current_user, student_id)
+        query = query.filter(GradeHistory.student_id == student.id)
+        if assignment_id is not None:
+            query = query.filter(GradeHistory.assignment_id == assignment_id)
+
+    if day is not None:
+        query = query.filter(GradeHistory.date == day)
+
+    rows = query.order_by(GradeHistory.changed_at.desc()).limit(200).all()
+    names = {
+        user.id: user.full_name
+        for user in db.query(Users).filter(
+            Users.id.in_({row.changed_by for row in rows} | {row.student_id for row in rows})
+        )
+    }
+    subjects = {
+        assignment.id: assignment.subject.name if assignment.subject else ""
+        for assignment in db.query(TeacherAssignments).filter(
+            TeacherAssignments.id.in_({row.assignment_id for row in rows})
+        )
+    }
+    return [
+        {
+            "id": row.id,
+            "assignment_id": row.assignment_id,
+            "subject_name": subjects.get(row.assignment_id),
+            "student_id": row.student_id,
+            "student_name": names.get(row.student_id),
+            "date": row.date,
+            "old_grade": row.old_grade,
+            "new_grade": row.new_grade,
+            "old_attendance": row.old_attendance,
+            "new_attendance": row.new_attendance,
+            "changed_by_name": names.get(row.changed_by),
+            "changed_at": row.changed_at,
+        }
+        for row in rows
+    ]
+
+
+# =====================================================
+# Айлык табелди Excel'ге жүктөө (районо үчүн отчёт)
+# =====================================================
+
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+@router.get("/month/export")
+def export_journal_month(
+    assignment_id: int,
+    month: Optional[str] = None,
+    current_user: Users = Depends(require_roles(*STAFF_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Ошол эле табель (GET /journal/month) Excel файл түрүндө: окуучулар × күндөр, орточо, катышпагандар."""
+    data = get_journal_month(assignment_id=assignment_id, month=month, current_user=current_user, db=db)
+    days = []
+    day = data["date_from"]
+    while day <= data["date_to"]:
+        days.append(day)
+        day += timedelta(days=1)
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = data["month"]
+    assignment = data["assignment"]
+    sheet.append([f'{assignment["class_name"]} · {assignment["subject_name"] or ""} · {assignment["teacher_name"] or ""}'])
+    sheet.append(["№", "Аты-жөнү", *[d.day for d in days], "Орточо", "Катышкан жок"])
+    for row in data["students"]:
+        cells = {cell["date"]: cell for cell in row["cells"]}
+        values = []
+        for d in days:
+            cell = cells.get(d)
+            if cell is None:
+                values.append("")
+            elif cell["grade_value"] is not None:
+                values.append(cell["grade_value"])
+            elif cell["attendance"] and cell["attendance"] != "Б":
+                values.append(cell["attendance"])
+            else:
+                values.append("")
+        sheet.append([row["number"], row["full_name"], *values, row["average"] or "", row["absent_count"]])
+
+    sheet.column_dimensions["A"].width = 5
+    sheet.column_dimensions["B"].width = 32
+    for index in range(len(days)):
+        sheet.column_dimensions[get_column_letter(index + 3)].width = 4
+
+    output = BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    filename = f"journal_{assignment['class_name']}_{data['month']}.xlsx".replace(" ", "_")
+    return StreamingResponse(
+        output,
+        media_type=XLSX_MEDIA_TYPE,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )

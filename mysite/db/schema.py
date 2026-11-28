@@ -187,6 +187,8 @@ class ClassOut(BaseSchema):
     school_id: int
     class_teacher_id: Optional[int]
     academic_year: str
+    # Жадыбалдагы сабактардын саны: жадыбал бетинде бош класс эмес, сабагы бар класс ачылат.
+    lessons_count: int = 0
 
 
 

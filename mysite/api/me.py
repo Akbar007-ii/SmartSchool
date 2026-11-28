@@ -1,5 +1,7 @@
 """Жеке кабинет: профиль, аватар, сыр сөз, окуучунун профили (значоктору менен)."""
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+import json
+
+from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from mysite.api.ratings import student_standing
@@ -119,6 +121,29 @@ def update_me(
     db.commit()
     db.refresh(current_user)
     return base_profile(current_user)
+
+
+PREFERENCES_MAX_SIZE = 8000
+
+
+@router.get("/me/preferences")
+def get_preferences(current_user: Users = Depends(get_current_user)):
+    """Жеке жөндөөлөр: frontend аларды ар бир түзмөктө колдонот."""
+    return current_user.preferences or {}
+
+
+@router.put("/me/preferences")
+def save_preferences(
+    data: dict = Body(...),
+    current_user: Users = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Жөндөөлөрдү толугу менен алмаштырат. Мазмунун frontend аныктайт, backend өлчөмүн гана текшерет."""
+    if len(json.dumps(data, ensure_ascii=False)) > PREFERENCES_MAX_SIZE:
+        raise HTTPException(status_code=400, detail="Жөндөөлөр өтө чоң")
+    current_user.preferences = data
+    db.commit()
+    return current_user.preferences
 
 
 @router.post("/me/avatar")

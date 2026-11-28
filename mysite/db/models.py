@@ -129,6 +129,9 @@ class Users(Base):
     # Класс жетекчи логиндер тизмесин биринчи ачканда түзүлөт.
     parent_code: Mapped[Optional[str]] = mapped_column(String(12), unique=True, nullable=True)
 
+    # Жеке жөндөөлөр (тема, түс, башкы бет, төмөнкү панель...): бардык түзмөктөрдө бирдей болушу үчүн.
+    preferences: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+
     # Мектептин баннерин колдонуучу өзүнө жылдырган абал: {"url": ..., "x": 0-100, "y": 0-100}.
     # Сүрөт баарына бирдей, абалы ар бир колдонуучуда өзүнчө.
     banner_position: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
@@ -1080,4 +1083,53 @@ class CurriculumProgress(Base):
 
     __table_args__ = (
         UniqueConstraint("class_id", "topic_id", name="unique_class_topic_progress"),
+    )
+
+
+# =====================================================
+# 19. GRADE HISTORY — баалардын тарыхы
+# =====================================================
+# Журналдагы ар бир өзгөртүү: ким, качан, кайсы бааны кайсыга алмаштырды.
+# Ата-эненин «бааны ким өзгөрттү?» деген суроосуна жооп жана мугалимди коргоо.
+
+class GradeHistory(Base):
+    __tablename__ = "grade_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    school_id: Mapped[int] = mapped_column(ForeignKey("schools.id"), nullable=False, index=True)
+    assignment_id: Mapped[int] = mapped_column(
+        ForeignKey("teacher_assignments.id", ondelete="CASCADE"), nullable=False
+    )
+    student_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    date: Mapped[dt_date] = mapped_column(Date, nullable=False)
+    old_grade: Mapped[Optional[int]] = mapped_column(Integer)
+    new_grade: Mapped[Optional[int]] = mapped_column(Integer)
+    old_attendance: Mapped[Optional[str]] = mapped_column(String(2))
+    new_attendance: Mapped[Optional[str]] = mapped_column(String(2))
+    changed_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_grade_history_assignment_date", "assignment_id", "date"),
+    )
+
+
+# =====================================================
+# 20. CLIENT ERRORS — сайттагы каталар
+# =====================================================
+# Браузерде болгон каталар (frontend жөнөтөт). Системалык администратор көрөт.
+
+class ClientErrors(Base):
+    __tablename__ = "client_errors"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    message: Mapped[str] = mapped_column(String(500), nullable=False)
+    stack: Mapped[Optional[str]] = mapped_column(Text)
+    url: Mapped[Optional[str]] = mapped_column(String(500))
+    user_agent: Mapped[Optional[str]] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
     )

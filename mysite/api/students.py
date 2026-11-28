@@ -2,6 +2,7 @@ import secrets
 import string
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from mysite.db.schema import StudentUpdate
 from mysite.services.accounts import change_email, new_parent_code, send_welcome_email
@@ -380,3 +381,75 @@ def get_student_history(
     }
 
 
+
+
+# =====================================================
+# Бир нече окуучу менен бир аракет (тизмеден белгилеп)
+# =====================================================
+
+class BulkStudents(BaseModel):
+    student_ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class BulkMove(BulkStudents):
+    class_id: int
+
+
+def _school_students(db: Session, school_id: int, student_ids: list[int]) -> list[Users]:
+    students = db.query(Users).filter(
+        Users.id.in_(set(student_ids)),
+        Users.school_id == school_id,
+        Users.role == "STUDENT",
+    ).all()
+    if len(students) != len(set(student_ids)):
+        raise HTTPException(status_code=404, detail="Айрым окуучулар табылган жок")
+    return students
+
+
+@router.post("/bulk/move")
+def bulk_move_students(
+    data: BulkMove,
+    current_user: Users = Depends(require_roles("DIRECTOR", "DEPUTY")),
+    db: Session = Depends(get_db),
+):
+    """Белгиленген окуучуларды ошол эле окуу жылынын башка классына которуу."""
+    target = db.query(Classes).filter(
+        Classes.id == data.class_id,
+        Classes.school_id == current_user.school_id,
+    ).first()
+    if target is None:
+        raise HTTPException(status_code=404, detail="Класс табылган жок")
+
+    students = _school_students(db, current_user.school_id, data.student_ids)
+    moved = 0
+    for student in students:
+        enrollment = db.query(StudentEnrollments).filter(
+            StudentEnrollments.student_id == student.id,
+            StudentEnrollments.academic_year == target.academic_year,
+            StudentEnrollments.status == "ACTIVE",
+        ).first()
+        if enrollment is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{student.full_name} {target.academic_year} окуу жылында окубайт",
+            )
+        if enrollment.class_id != target.id:
+            enrollment.class_id = target.id
+            moved += 1
+
+    db.commit()
+    return {"message": "Окуучулар которулду", "moved": moved}
+
+
+@router.post("/bulk/deactivate")
+def bulk_deactivate_students(
+    data: BulkStudents,
+    current_user: Users = Depends(require_roles("DIRECTOR", "DEPUTY")),
+    db: Session = Depends(get_db),
+):
+    """Белгиленген окуучуларды активсиз кылуу (мисалы, мектептен кеткендер)."""
+    students = _school_students(db, current_user.school_id, data.student_ids)
+    for student in students:
+        student.is_active = False
+    db.commit()
+    return {"message": "Окуучулар активсиз кылынды", "count": len(students)}

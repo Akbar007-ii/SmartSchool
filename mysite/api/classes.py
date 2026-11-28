@@ -1,10 +1,11 @@
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from mysite.db.database import get_db
-from mysite.db.models import Classes, Users
+from mysite.db.models import Classes, ScheduleLessons, Users
 from mysite.db.schema import ClassCreate, ClassOut,ClassTeacherAssign
 from mysite.security.permissions import (
     get_current_user,
@@ -29,6 +30,15 @@ def get_classes(
         Classes.grade_number,
         Classes.letter
     ).all()
+
+    lessons = dict(
+        db.query(ScheduleLessons.class_id, func.count(ScheduleLessons.id))
+        .filter(ScheduleLessons.class_id.in_([c.id for c in classes]))
+        .group_by(ScheduleLessons.class_id)
+        .all()
+    )
+    for school_class in classes:
+        school_class.lessons_count = lessons.get(school_class.id, 0)
 
     return classes
 

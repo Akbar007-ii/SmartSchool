@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from mysite.api import (auth,schools,users,classes,subjects,teacher_assignments,teacher_import,
+from mysite.api import (auth,client_errors,dashboard_home,schools,users,classes,subjects,teacher_assignments,teacher_import,
                         student_import,students,student_promotion,parents,
                         admin,excel_templates,journal,homeworks,absence_requests,
                         ratings,olympiad,me,announcements,notifications,public,teachers,
@@ -57,6 +57,8 @@ app.mount(MEDIA_URL, ProtectedMediaFiles(directory=MEDIA_ROOT), name="media")
 
 app.include_router(auth.router)
 app.include_router(me.router)
+app.include_router(client_errors.router)
+app.include_router(dashboard_home.router)
 app.include_router(public.router)
 app.include_router(system.router)
 app.include_router(admin.router)

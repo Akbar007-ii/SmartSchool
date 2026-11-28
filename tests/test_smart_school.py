@@ -389,6 +389,99 @@ def test_journal_month_periods_and_performance(client, freeze_time):
     assert client.get("/dashboard/performance", headers=auth(S["teacher"])).status_code == 403
 
 
+def test_grade_history_notifications_and_export(client, freeze_time):
+    frozen = freeze_time(10, 0)
+    today = str(frozen.date())
+
+    # Баа өзгөрдү: тарыхка жазылат, окуучуга жана ата-энеге билдирүү келет
+    r = client.put("/journal", headers=auth(S["teacher"]), json={
+        "assignment_id": S["assignment"], "date": today,
+        "entries": [{"student_id": S["erkin_id"], "grade_value": 3, "attendance": "Б"}]})
+    assert r.status_code == 200, r.text
+
+    r = client.get(f"/journal/history?assignment_id={S['assignment']}&day={today}", headers=auth(S["teacher"]))
+    assert r.status_code == 200, r.text
+    change = next(h for h in r.json() if h["student_id"] == S["erkin_id"] and h["new_grade"] == 3)
+    assert change["old_grade"] == 5 and change["changed_by_name"]
+
+    # Ата-эне өз баласынын тарыхын көрөт, башка класстын сабагы боюнча эмес
+    r = client.get(f"/journal/history?student_id={S['erkin_id']}", headers=auth(S["parent"]))
+    assert r.status_code == 200 and any(h["new_grade"] == 3 for h in r.json())
+    assert client.get(f"/journal/history?assignment_id={S['assignment']}", headers=auth(S["erkin"])).status_code in (200, 403)
+
+    titles = [n["title"] for n in client.get("/notifications", headers=auth(S["erkin"])).json()]
+    assert any(title.startswith("Жаңы баа: 3") for title in titles)
+    parent_titles = [n["title"] for n in client.get("/notifications", headers=auth(S["parent"])).json()]
+    assert any(title.startswith("Жаңы баа: 3") for title in parent_titles)
+
+    # Айлык табель Excel файл болуп жүктөлөт; окуучуга жабык
+    r = client.get(f"/journal/month/export?assignment_id={S['assignment']}&month={today[:7]}", headers=auth(S["director"]))
+    assert r.status_code == 200 and r.content[:2] == b"PK"
+    assert client.get(f"/journal/month/export?assignment_id={S['assignment']}", headers=auth(S["erkin"])).status_code == 403
+
+    # Мурдагы баа кайтарылат — кийинки тесттер 5 күтөт
+    r = client.put("/journal", headers=auth(S["teacher"]), json={
+        "assignment_id": S["assignment"], "date": today,
+        "entries": [{"student_id": S["erkin_id"], "grade_value": 5, "attendance": "Б"}]})
+    assert r.status_code == 200, r.text
+
+
+def test_preferences_dashboard_home_and_client_errors(client):
+    # Жеке жөндөөлөр сакталат жана кайра окулат; өтө чоң болсо — 400
+    assert client.get("/me/preferences", headers=auth(S["teacher"])).json() == {}
+    prefs = {"accent": "green", "theme": "dark", "mobileTabs": ["journal"]}
+    r = client.put("/me/preferences", headers=auth(S["teacher"]), json=prefs)
+    assert r.status_code == 200 and r.json() == prefs
+    assert client.get("/me/preferences", headers=auth(S["teacher"])).json() == prefs
+    assert client.put("/me/preferences", headers=auth(S["teacher"]), json={"x": "a" * 9000}).status_code == 400
+    assert client.get("/me/preferences").status_code == 401
+
+    # Башкы бет бир суроо менен
+    r = client.get("/dashboard/home", headers=auth(S["parent"]))
+    assert r.status_code == 200, r.text
+    assert {"stats", "rating", "announcements", "notifications", "unread"} <= set(r.json())
+
+    # Сайттын катасы: кирбеген колдонуучу да жөнөтө алат, көрүү — системалык администратор гана
+    assert client.post("/client-errors", json={"message": "TypeError: x is undefined", "url": "/ky"}).status_code == 204
+    assert client.post("/client-errors", headers=auth(S["teacher"]), json={"message": "Boom"}).status_code == 204
+    assert client.post("/client-errors", json={"message": ""}).status_code == 422
+    assert client.get("/system/client-errors", headers=auth(S["director"])).status_code == 403
+
+    # Класстардын тизмесинде жадыбалдагы сабактардын саны бар
+    classes = client.get("/classes/", headers=auth(S["director"])).json()
+    assert all("lessons_count" in c for c in classes)
+
+
+def test_bulk_move_and_deactivate_students(client):
+    h = auth(S["director"])
+    r = client.post("/classes/", headers=h, json={"grade_number": 11, "letter": "Д", "academic_year": "2026-2027"})
+    assert r.status_code == 200, r.text
+    other_class = r.json()["id"]
+
+    # Мугалим массалык аракет кыла албайт; бөтөн окуучу — 404
+    assert client.post("/students/bulk/move", headers=auth(S["teacher"]), json={
+        "student_ids": [S["bekzat_id"]], "class_id": other_class}).status_code == 403
+    assert client.post("/students/bulk/move", headers=h, json={
+        "student_ids": [999999], "class_id": other_class}).status_code == 404
+
+    r = client.post("/students/bulk/move", headers=h, json={"student_ids": [S["bekzat_id"]], "class_id": other_class})
+    assert r.status_code == 200 and r.json()["moved"] == 1
+    students = {s["id"]: s for s in client.get("/students/", headers=h).json()}
+    assert students[S["bekzat_id"]]["class_id"] == other_class
+
+    # Кайра өз классына — кийинки тесттер үчүн
+    r = client.post("/students/bulk/move", headers=h, json={"student_ids": [S["bekzat_id"]], "class_id": S["class"]})
+    assert r.status_code == 200 and r.json()["moved"] == 1
+
+    r = client.post("/students/", headers=h, json={
+        "full_name": "Кеткен Окуучу", "email": "left.student@example.com", "class_id": S["class"]})
+    assert r.status_code == 200, r.text
+    left_id = r.json()["id"]
+    r = client.post("/students/bulk/deactivate", headers=h, json={"student_ids": [left_id]})
+    assert r.status_code == 200 and r.json()["count"] == 1
+    assert client.delete(f"/classes/{other_class}", headers=h).status_code == 200
+
+
 def test_announcement_audience(client):
     r = client.post("/announcements", headers=auth(S["director"]),
                     data={"title": "Ата-энелер чогулушу", "audience": "PARENT,STUDENT"})
